@@ -45,10 +45,15 @@ To stop a phone (lost phone, staff left), click **Remove** on the admin page.
 | A *different* photo arrives with a name already in the inbox | saved as `AWRG101 (2).jpg` and flagged **DUPLICATE NAME** in red |
 | Name already exists in the Prime folder | saved, flagged **ALREADY IN PRIME FOLDER** |
 
-The admin page shows the last 60 photos. Everything is also logged to `received.csv`, which opens in Excel.
+The admin page shows the last 60 photos. Everything is also logged to `received.csv`, which opens in Excel. It is fine to keep it open; uploads keep working and the log catches up once you close it.
 
 ## If a phone shows a red PC badge
 
 - Check that **Tailscale is on** (the VPN icon shows) on the phone, and that the PC is awake.
 - Check that the receiver window is still open on the PC.
 - The phone keeps every photo and retries by itself, so nothing is lost.
+
+## Updating the receiver
+
+Close the receiver window, replace `receiver.py` with the new one (keep your `config.json` and `state.json`),
+then start `start-receiver.bat` again. Paired phones keep working, so there's no need to scan again.

@@ -43,6 +43,10 @@ export interface ShopPcStatus {
   sentToday: number;
   lastError: string | null;
   lastSentAt: number | null;
+  /** Photos saved before pairing that are not sent yet (only sent after "Send older photos"). */
+  olderNotSent: number;
+  /** Photos the PC refused or that can't be read on this phone, with the reason. */
+  skippedPhotos: { filename: string; reason: string }[];
 }
 
 export interface PairingInfo {
@@ -78,7 +82,8 @@ export function parsePairingCode(raw: string): PairingInfo {
 /** True when this saved photo still needs to reach the PC. */
 export function needsSending(photo: Pick<PhotoMetadata, 'filename' | 'timestamp'>, sent: SentRecord | undefined, sendFrom: number): boolean {
   if (sent) return sent.filename !== photo.filename || sent.timestamp !== photo.timestamp;
-  return photo.timestamp >= sendFrom;
+  if (sendFrom <= 0) return true;
+  return typeof photo.timestamp === 'number' && photo.timestamp >= sendFrom;
 }
 
 export async function getShopPcConnection(): Promise<ShopPcConnection | null> {
@@ -178,6 +183,7 @@ export async function testShopPc(): Promise<string> {
 let status: ShopPcStatus = {
   connected: false, paused: false, online: true, sending: false,
   waiting: 0, sentToday: 0, lastError: null, lastSentAt: null,
+  olderNotSent: 0, skippedPhotos: [],
 };
 const listeners = new Set<(s: ShopPcStatus) => void>();
 let running = false;
@@ -185,7 +191,18 @@ let rerun = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let failures = 0;
 /** Photos that can't be sent this session (missing image, rejected name). They don't block the rest. */
-const skipped = new Map<string, string>();
+const skipped = new Map<string, { key: string; filename: string; reason: string }>();
+
+function skippedList() {
+  return [...skipped.values()].map(({ filename, reason }) => ({ filename, reason }));
+}
+
+/** Gives skipped photos another try (e.g. after fixing the name on the phone or updating the PC receiver). */
+export function retrySkippedPhotos() {
+  skipped.clear();
+  setStatus({ skippedPhotos: [], lastError: null });
+  wake();
+}
 
 
 function setStatus(patch: Partial<ShopPcStatus>) {
@@ -254,11 +271,14 @@ async function cycle(): Promise<void> {
     const [photos, sent] = await Promise.all([getAllPhotos(), getSentRecords()]);
     const pending = photos
       .filter((p) => needsSending(p, sent.get(p.id), conn.sendFrom))
-      .filter((p) => skipped.get(p.id) !== `${p.filename}@${p.timestamp}`)
+      .filter((p) => skipped.get(p.id)?.key !== `${p.filename}@${p.timestamp}`)
       .sort((a, b) => a.timestamp - b.timestamp);
     const today = new Date().toDateString();
     const sentToday = [...sent.values()].filter((r) => new Date(r.sentAt).toDateString() === today).length;
-    setStatus({ connected: true, paused: conn.paused, online, waiting: pending.length, sentToday });
+    const olderNotSent = conn.sendFrom > 0
+      ? photos.filter((p) => !sent.has(p.id) && !(p.timestamp >= conn.sendFrom)).length
+      : 0;
+    setStatus({ connected: true, paused: conn.paused, online, waiting: pending.length, sentToday, olderNotSent, skippedPhotos: skippedList() });
     if (conn.paused || !online || pending.length === 0) {
       nextDelay = pending.length ? 5000 : 4000;
       return;
@@ -278,13 +298,13 @@ async function cycle(): Promise<void> {
           await db.put('settings', r.value, SENT_PREFIX + pair[j].id);
           delivered++;
         } else if (r.reason instanceof PermanentSendError) {
-          skipped.set(pair[j].id, `${pair[j].filename}@${pair[j].timestamp}`);
-          setStatus({ lastError: `${pair[j].filename}: ${r.reason.message}` });
+          skipped.set(pair[j].id, { key: `${pair[j].filename}@${pair[j].timestamp}`, filename: pair[j].filename, reason: r.reason.message });
+          setStatus({ skippedPhotos: skippedList() });
         } else {
           throw r.reason;
         }
       }
-      if (delivered) setStatus({ waiting: pending.length - delivered, sentToday: sentToday + delivered, lastSentAt: Date.now() });
+      setStatus({ waiting: pending.length - Math.min(batch.length, i + pair.length), sentToday: sentToday + delivered, ...(delivered ? { lastSentAt: Date.now() } : {}) });
     }
     failures = 0;
     if (delivered === batch.length) setStatus({ lastError: null });

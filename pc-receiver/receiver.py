@@ -39,7 +39,8 @@ LOG_PATH = HERE / "received.csv"
 PHONE_PORT = 8765
 ADMIN_PORT = 8766
 MAX_BYTES = 40 * 1024 * 1024
-SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()\-]{0,150}\.(jpg|jpeg)$", re.IGNORECASE)
+# Any name Windows can store, ending in .jpg/.jpeg. Blocks path tricks and reserved characters only.
+SAFE_NAME = re.compile(r'^[^<>:"/\\|?*\x00-\x1f.][^<>:"/\\|?*\x00-\x1f]{0,180}\.(jpg|jpeg)$', re.IGNORECASE)
 PAIRING_PREFIX = "SJPC1"
 
 DEFAULT_CONFIG = {
@@ -108,20 +109,51 @@ def detect_public_url() -> str:
 PUBLIC_URL = detect_public_url()
 
 
+LOG_COLUMNS = ["time", "phone", "filename_from_phone", "saved_as", "note"]
+recent_rows: list[dict] = []   # in-memory copy for the admin page, so it works even if the CSV is locked
+pending_rows: list[list[str]] = []
+
+
 def log_row(phone: str, filename: str, saved_as: str, note: str) -> None:
-    new = not LOG_PATH.exists()
-    with LOG_PATH.open("a", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(["time", "phone", "filename_from_phone", "saved_as", "note"])
-        w.writerow([datetime.now().strftime("%Y-%m-%d %H:%M:%S"), phone, filename, saved_as, note])
+    row = [datetime.now().strftime("%Y-%m-%d %H:%M:%S"), phone, filename, saved_as, note]
+    recent_rows.append(dict(zip(LOG_COLUMNS, row)))
+    del recent_rows[:-200]
+    pending_rows.append(row)
+    try:
+        new = not LOG_PATH.exists()
+        with LOG_PATH.open("a", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(LOG_COLUMNS)
+            w.writerows(pending_rows)
+        pending_rows.clear()
+    except OSError:
+        # Usually received.csv is open in Excel. The photo is already saved; rows are written later.
+        say("(log file is open in another program - log rows will be written when it is closed)")
+
+
+def say(text: str) -> None:
+    """Prints without ever crashing on the Windows console (emoji / Hindi names etc.)."""
+    try:
+        print(text)
+    except Exception:
+        try:
+            print(text.encode("ascii", "replace").decode())
+        except Exception:
+            pass
 
 
 def recent_log(limit=60):
-    if not LOG_PATH.exists():
-        return []
-    with LOG_PATH.open(encoding="utf-8-sig") as f:
-        rows = list(csv.DictReader(f))
+    """CSV rows plus any rows still waiting to be written (CSV locked). Falls back to memory."""
+    try:
+        if LOG_PATH.exists():
+            with LOG_PATH.open(encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+        else:
+            rows = []
+        rows += [dict(zip(LOG_COLUMNS, r)) for r in pending_rows]
+    except OSError:
+        rows = list(recent_rows)
     return rows[-limit:][::-1]
 
 
@@ -179,7 +211,7 @@ def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes) -> di
 
     note = "; ".join(notes)
     log_row(phone, filename, target.name, note)
-    print(f"[{datetime.now():%H:%M:%S}] {phone}: {target.name} {('- ' + note) if note else ''}")
+    say(f"[{datetime.now():%H:%M:%S}] {phone}: {target.name} {('- ' + note) if note else ''}")
     return {"ok": True, "savedAs": target.name, "note": note}
 
 
@@ -249,22 +281,25 @@ class PhoneAPI(BaseHTTPRequestHandler):
                     state["phones"][key]["name"] = name
                 state["phones"][key]["paired"] = int(time.time())
                 save_json(STATE_PATH, state)
-            print(f"Phone paired: {state['phones'][key]['name']}")
+            say(f"Phone paired: {state['phones'][key]['name']}")
             return self.reply(200, {"ok": True, "pcName": config["pc_name"]})
 
         if path == "/api/upload":
             filename = os.path.basename(unquote(self.headers.get("x-filename", ""))).strip()
             photo_id = (self.headers.get("x-photo-id") or "").strip()[:80]
             if not SAFE_NAME.match(filename):
-                return self.reply(400, {"error": f"Filename not allowed: {filename!r}"})
+                say(f"REFUSED name from {state['phones'][key]['name']}: {filename!r}")
+                return self.reply(400, {"error": "Name has characters Windows can't use in a file name"})
             if not photo_id:
                 return self.reply(400, {"error": "Missing photo id."})
             if len(data) < 1000 or data[:2] != b"\xff\xd8":
-                return self.reply(400, {"error": "Not a JPEG photo."})
+                say(f"REFUSED {filename}: not a JPEG ({len(data)} bytes)")
+                return self.reply(400, {"error": "Saved image is not a JPEG"})
             try:
                 return self.reply(200, store_photo(key, photo_id, filename, data))
-            except OSError as e:
-                return self.reply(500, {"error": f"PC could not save the file: {e}"})
+            except Exception as e:  # never drop the connection: tell the phone what went wrong
+                say(f"ERROR saving {filename}: {e}")
+                return self.reply(500, {"error": f"PC could not save {filename}: {e}"})
 
         self.reply(404, {"error": "Not found"})
 
@@ -315,9 +350,9 @@ def render_admin(new_key: str | None = None) -> str:
         for k, p in state["phones"].items() if not p.get("removed")
     ) or "<tr><td colspan=4>No phones yet - click Add phone.</td></tr>"
     log = "".join(
-        f"<tr><td>{html.escape(r['time'])}</td><td>{html.escape(r['phone'])}</td><td>{html.escape(r['saved_as'])}</td>"
-        f"<td class='{'warn' if r['note'] and r['note'] != 'retake, replaced' else ''}'>{html.escape(r['note'])}</td></tr>"
-        for r in recent_log()
+        f"<tr><td>{html.escape(r.get('time') or '')}</td><td>{html.escape(r.get('phone') or '')}</td><td>{html.escape(r.get('saved_as') or '')}</td>"
+        f"<td class='{'warn' if r.get('note') and r.get('note') != 'retake, replaced' else ''}'>{html.escape(r.get('note') or '')}</td></tr>"
+        for r in recent_log() if isinstance(r, dict)
     ) or "<tr><td colspan=4>Nothing yet.</td></tr>"
     url_warning = "" if PUBLIC_URL else (
         "<p class='warn'>Tailscale HTTPS address not found. Install Tailscale, then run "

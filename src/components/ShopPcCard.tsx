@@ -12,6 +12,7 @@ import {
   disconnectShopPc,
   getShopPcConnection,
   pairWithShopPc,
+  retrySkippedPhotos,
   sendExistingPhotos,
   setShopPcPaused,
   subscribeShopPcStatus,
@@ -174,7 +175,7 @@ export function ShopPcCard() {
                     ) : status.waiting > 0 ? (
                       <><Upload className="h-4 w-4 text-primary" />Sending… {status.waiting} waiting</>
                     ) : (
-                      <><CheckCircle2 className="h-4 w-4 text-green-600" />All photos sent</>
+                      <><CheckCircle2 className="h-4 w-4 text-green-600" />{status.olderNotSent ? 'All new photos sent' : 'All photos sent'}</>
                     )}
                   </div>
                   <div className="text-muted-foreground">
@@ -184,6 +185,21 @@ export function ShopPcCard() {
                 </>
               )}
             </div>
+            {status && status.skippedPhotos.length > 0 && (
+              <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm space-y-2">
+                <div className="font-medium text-destructive">
+                  {status.skippedPhotos.length} photo{status.skippedPhotos.length === 1 ? '' : 's'} not sent
+                </div>
+                <ul className="max-h-40 overflow-y-auto space-y-1 text-xs">
+                  {status.skippedPhotos.slice(0, 50).map((p) => (
+                    <li key={p.filename}><span className="font-mono">{p.filename}</span> - {p.reason}</li>
+                  ))}
+                </ul>
+                <Button size="sm" variant="outline" onClick={retrySkippedPhotos}>
+                  <RefreshCw className="mr-2 h-4 w-4" />Try these again
+                </Button>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-2">
               <Button variant="outline" disabled={busy} onClick={() => void run(async () => {
                 const name = await testShopPc();
@@ -194,8 +210,16 @@ export function ShopPcCard() {
               <Button variant="outline" disabled={busy} onClick={() => void run(() => setShopPcPaused(!conn.paused))}>
                 {conn.paused ? <><Play className="mr-2 h-4 w-4" />Resume</> : <><Pause className="mr-2 h-4 w-4" />Pause</>}
               </Button>
-              <Button variant="outline" disabled={busy || conn.sendFrom === 0} onClick={() => void run(sendExistingPhotos, 'Older photos queued')}>
-                <Upload className="mr-2 h-4 w-4" />Send older photos
+              <Button
+                variant="outline"
+                disabled={busy || !status?.olderNotSent}
+                onClick={() => {
+                  const n = status?.olderNotSent ?? 0;
+                  void run(sendExistingPhotos, `Sending ${n} older photo${n === 1 ? '' : 's'}`);
+                }}
+              >
+                <Upload className="mr-2 h-4 w-4" />
+                {status?.olderNotSent ? `Send ${status.olderNotSent} older` : 'No older to send'}
               </Button>
               <Button variant="outline" disabled={busy} onClick={() => void run(disconnectShopPc, 'Disconnected from shop PC')}>
                 <Unplug className="mr-2 h-4 w-4" />Disconnect
