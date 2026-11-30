@@ -171,6 +171,13 @@ def unique_path(folder: Path, name: str) -> Path:
         n += 1
 
 
+def same_bytes(path: Path, data: bytes) -> bool:
+    try:
+        return path.stat().st_size == len(data) and path.read_bytes() == data
+    except OSError:
+        return False
+
+
 def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes) -> dict:
     """Writes one photo into the inbox. Returns {savedAs, note}."""
     phone = state["phones"][phone_key]["name"]
@@ -182,8 +189,8 @@ def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes) -> di
 
         if prev_path and prev_path.exists():
             if prev.get("filename", prev["savedAs"]) == filename:
-                target = prev_path  # retake of the same photo: replace it in place
-                notes.append("retake, replaced")
+                target = prev_path  # same photo again: replace it in place
+                notes.append("sent again (same photo)" if same_bytes(prev_path, data) else "retake, replaced")
             else:
                 # Same photo renamed on the phone: park the old file instead of leaving two copies.
                 replaced = INBOX / "_replaced"
@@ -193,7 +200,9 @@ def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes) -> di
 
         if target is None:
             target = INBOX / filename
-            if target.exists():
+            if target.exists() and same_bytes(target, data):
+                notes.append("sent again (same photo)")  # identical file already there: no (2) copy
+            elif target.exists():
                 target = unique_path(INBOX, filename)  # never overwrite another photo's file
                 notes.append("DUPLICATE NAME - another photo already has this name, check tag number")
 
@@ -351,7 +360,7 @@ def render_admin(new_key: str | None = None) -> str:
     ) or "<tr><td colspan=4>No phones yet - click Add phone.</td></tr>"
     log = "".join(
         f"<tr><td>{html.escape(r.get('time') or '')}</td><td>{html.escape(r.get('phone') or '')}</td><td>{html.escape(r.get('saved_as') or '')}</td>"
-        f"<td class='{'warn' if r.get('note') and r.get('note') != 'retake, replaced' else ''}'>{html.escape(r.get('note') or '')}</td></tr>"
+        f"<td class='{'warn' if r.get('note') and r.get('note') not in ('retake, replaced', 'sent again (same photo)') else ''}'>{html.escape(r.get('note') or '')}</td></tr>"
         for r in recent_log() if isinstance(r, dict)
     ) or "<tr><td colspan=4>Nothing yet.</td></tr>"
     url_warning = "" if PUBLIC_URL else (
