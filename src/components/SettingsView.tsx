@@ -24,6 +24,7 @@ import {
 } from '@/lib/storage';
 import { EXPORT_BATCH_SIZE, exportPhotoBatch, exportAndShareAllBatches, type ExportablePhoto } from '@/lib/export';
 import { useToast } from '@/hooks/use-toast';
+import { ShopPcCard } from '@/components/ShopPcCard';
 import { normalizeTaggingLineBaseUrl, testTaggingLineConnection } from '@/lib/tagging-line';
 
 interface SettingsViewProps {
@@ -317,6 +318,8 @@ export function SettingsView({ onBack }: SettingsViewProps) {
       </div>
       
       <div className="p-4 space-y-6 pb-safe">
+        <ShopPcCard />
+
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2"><Link2 className="h-5 w-5" />Tagging Line connection</CardTitle>

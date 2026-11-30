@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
+import { ShopPcPill } from '@/components/ShopPcPill';
 import { Camera, Settings, Lock, Unlock, AlertCircle, Eye, List, Layers, ArrowLeft } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -324,6 +325,7 @@ export function CameraView({ onOpenSettings, onOpenConnected, onExitConnected, o
         <div className="flex flex-wrap items-center justify-end gap-1">
           <Camera className="h-5 w-5 text-primary" />
           <span className="font-medium">Today: {todayCount} photos</span>
+          <ShopPcPill />
         </div>
         <div className="flex items-center gap-2">
           {connected ? (
