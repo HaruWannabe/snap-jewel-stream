@@ -171,6 +171,27 @@ export async function sendExistingPhotos(): Promise<void> {
   if (conn) await saveConnection({ ...conn, sendFrom: 0 });
 }
 
+/**
+ * Sends the given photos to the PC again, even if they were sent before or were
+ * taken before pairing. Returns how many were queued.
+ */
+export async function resendToShopPc(photoIds: string[]): Promise<number> {
+  const conn = await getShopPcConnection();
+  if (!conn) throw new Error('This phone is not connected to a shop PC. Pair it in Settings first.');
+  const db = await getDB();
+  const tx = db.transaction('settings', 'readwrite');
+  // A record that can never match a real photo forces exactly one more send.
+  const forced: SentRecord = { filename: '', timestamp: -1, sentAt: 0 };
+  for (const id of photoIds) {
+    skipped.delete(id);
+    void tx.store.put(forced, SENT_PREFIX + id);
+  }
+  await tx.done;
+  setStatus({ skippedPhotos: skippedList(), lastError: null });
+  wake();
+  return photoIds.length;
+}
+
 export async function testShopPc(): Promise<string> {
   const conn = await getShopPcConnection();
   if (!conn) throw new Error('Not paired with a shop PC.');
