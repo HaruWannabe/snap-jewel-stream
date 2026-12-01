@@ -25,7 +25,8 @@ export interface TaggingLineItem {
   sequence: number;
   tray_code: string;
   compartment_no: number;
-  ser_no: number;
+  ser_no: number | null;
+  /** ERP filename once the bot has tagged the item; until then a provisional lot-tray-compartment name. */
   filename: string;
   pcs: number;
   status: 'pending' | 'done' | 'skipped';
@@ -56,6 +57,17 @@ export class TaggingLineError extends Error {
     this.name = 'TaggingLineError';
     this.status = status;
   }
+}
+
+/**
+ * Photography no longer waits for the ERP bot. Until an item has its tag number the
+ * server sends no filename, so the photo is captured under a provisional name that is
+ * unique per lot (tray letters are lot-wide). The server ignores client filenames and
+ * renames the stored photo to the ERP name when the bot tags the item.
+ */
+export function provisionalFilename(lotNo: string, trayCode: string | null | undefined, compartmentNo: number, sequence: number): string {
+  const tray = trayCode ? `${trayCode}-${String(compartmentNo).padStart(2, '0')}` : `S${sequence}`;
+  return `${lotNo || 'LOT'}-${tray}.jpg`;
 }
 
 export function canFinishSublot(queuedUploads: number): boolean {
@@ -130,7 +142,10 @@ export async function getTaggingLineSublot(
   const merged = { ...outer, ...(inner as object) } as TaggingLineSublot & Record<string, unknown>;
   if (!merged.product_name && typeof outer.product_name === 'string') merged.product_name = outer.product_name;
   merged.trays = Array.isArray(merged.trays) ? merged.trays : [];
-  merged.items = Array.isArray(merged.items) ? merged.items : [];
+  merged.items = (Array.isArray(merged.items) ? merged.items : []).map((item) => ({
+    ...item,
+    filename: item.filename || provisionalFilename(merged.lot_no, item.tray_code, item.compartment_no, item.sequence),
+  }));
   return merged;
 }
 

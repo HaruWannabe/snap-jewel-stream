@@ -31,17 +31,28 @@ export function useCamera(): UseCameraReturn {
     try {
       setError(null);
       
-      // iPhone 11 max resolution constraints
-      const constraints: MediaStreamConstraints = {
-        video: {
-          facingMode: { exact: 'environment' }, // Rear camera only
-          width: { ideal: 4032 }, // iPhone 11 max
-          height: { ideal: 3024 },
-        },
-        audio: false,
-      };
-      
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
+      // Rear camera at the highest resolution first (iPhone 11 max is 4032x3024).
+      // If the device has no rear camera (PC webcam, some tablets) fall back to
+      // whatever camera exists instead of failing with an error.
+      const size = { width: { ideal: 4032 }, height: { ideal: 3024 } };
+      const attempts: MediaStreamConstraints[] = [
+        { video: { facingMode: { exact: 'environment' }, ...size }, audio: false },
+        { video: { facingMode: { ideal: 'environment' }, ...size }, audio: false },
+        { video: true, audio: false },
+      ];
+      let stream: MediaStream | null = null;
+      let lastError: unknown = null;
+      for (const constraints of attempts) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+          break;
+        } catch (err) {
+          lastError = err;
+          // permission refused: trying other constraints will not help
+          if (err instanceof Error && err.name === 'NotAllowedError') break;
+        }
+      }
+      if (!stream) throw lastError ?? new Error('Failed to start camera');
       streamRef.current = stream;
       
       const track = stream.getVideoTracks()[0];

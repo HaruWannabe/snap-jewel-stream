@@ -15,7 +15,18 @@ const CONNECTION_KEY = 'shoppc:connection';
 const SENT_PREFIX = 'shoppc:sent:';
 const SENT_RANGE_END = 'shoppc:sent:\uffff';
 
-class PermanentSendError extends Error {}
+class HttpError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+class PermanentSendError extends HttpError {}
+
+/**
+ * The PC is told which recent photos still exist on this phone, so a photo deleted
+ * here (wrong category, bad shot) is moved out of the PC inbox too. Only photos taken
+ * in this window are listed; the PC never touches older files.
+ */
+export const MANIFEST_WINDOW_MS = 72 * 3600 * 1000;
+const MANIFEST_REFRESH_MS = 10 * 60 * 1000;
 
 export interface ShopPcConnection {
   baseUrl: string;
@@ -123,8 +134,8 @@ async function request(conn: Pick<ShopPcConnection, 'baseUrl' | 'deviceKey'>, pa
     if (!res.ok) {
       const msg = payload && typeof payload.error === 'string' ? payload.error : `PC replied ${res.status}`;
       // 400/413/422: this one photo was rejected; 401/403/5xx: affects everything, keep retrying.
-      if (res.status === 400 || res.status === 413 || res.status === 422) throw new PermanentSendError(msg);
-      throw new Error(msg);
+      if (res.status === 400 || res.status === 413 || res.status === 422) throw new PermanentSendError(msg, res.status);
+      throw new HttpError(msg, res.status);
     }
     return payload;
   } catch (error) {
@@ -255,20 +266,64 @@ function wake() {
   schedule(300);
 }
 
+/** Which recent photos are still on this phone (see MANIFEST_WINDOW_MS). */
+export function manifestFor(photos: Pick<PhotoMetadata, 'id' | 'timestamp'>[], now: number): { since: number; ids: string[] } {
+  const since = now - MANIFEST_WINDOW_MS;
+  const ids = photos.filter((p) => typeof p.timestamp === 'number' && p.timestamp >= since).map((p) => p.id).sort();
+  return { since, ids };
+}
+
+let lastManifest = '';
+let lastManifestAt = 0;
+let manifestUnsupported = false;
+
+/** Sent before uploads, so a delete-then-retake under the same name replaces cleanly on the PC. */
+async function syncManifest(conn: ShopPcConnection, photos: PhotoMetadata[]): Promise<void> {
+  if (manifestUnsupported) return;
+  const manifest = manifestFor(photos, Date.now());
+  const key = `${conn.deviceKey}|${manifest.ids.join(',')}`;
+  if (key === lastManifest && Date.now() - lastManifestAt < MANIFEST_REFRESH_MS) return;
+  try {
+    await request(conn, '/api/manifest', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(manifest),
+    });
+    lastManifest = key;
+    lastManifestAt = Date.now();
+  } catch (error) {
+    // an older receiver has no /api/manifest: photos still send, deletes just aren't mirrored
+    if (error instanceof HttpError && (error.status === 404 || error instanceof PermanentSendError)) manifestUnsupported = true;
+    else throw error;
+  }
+}
+
+async function sha256Hex(blob: Blob): Promise<string | null> {
+  try {
+    if (!globalThis.crypto?.subtle) return null;
+    const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return null;
+  }
+}
+
 async function sendOne(conn: ShopPcConnection, photo: PhotoMetadata): Promise<SentRecord> {
   const blob = await getPhotoBlob(photo.id);
-  if (!blob) throw new PermanentSendError(`Image for ${photo.filename} is missing on this phone.`);
-  const reply = await request(conn, '/api/upload', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'image/jpeg',
-      'x-photo-id': photo.id,
-      'x-filename': encodeURIComponent(photo.filename),
-      'x-taken-at': String(photo.timestamp),
-      'x-phone-name': encodeURIComponent(conn.phoneName),
-    },
-    body: blob,
-  });
+  if (!blob) throw new PermanentSendError(`Image for ${photo.filename} is missing on this phone.`, 0);
+  // Size + checksum let the PC refuse a copy that arrived cut off (the half-grey photo)
+  // instead of saving it; it answers 409 and this photo is simply sent again.
+  const headers: Record<string, string> = {
+    'Content-Type': 'image/jpeg',
+    'x-photo-id': photo.id,
+    'x-filename': encodeURIComponent(photo.filename),
+    'x-taken-at': String(photo.timestamp),
+    'x-phone-name': encodeURIComponent(conn.phoneName),
+    'x-size': String(blob.size),
+  };
+  const sha = await sha256Hex(blob);
+  if (sha) headers['x-sha256'] = sha;
+  const reply = await request(conn, '/api/upload', { method: 'POST', headers, body: blob });
   return {
     filename: photo.filename,
     timestamp: photo.timestamp,
@@ -300,8 +355,13 @@ async function cycle(): Promise<void> {
       ? photos.filter((p) => !sent.has(p.id) && !(p.timestamp >= conn.sendFrom)).length
       : 0;
     setStatus({ connected: true, paused: conn.paused, online, waiting: pending.length, sentToday, olderNotSent, skippedPhotos: skippedList() });
-    if (conn.paused || !online || pending.length === 0) {
-      nextDelay = pending.length ? 5000 : 4000;
+    if (conn.paused || !online) {
+      nextDelay = 5000;
+      return;
+    }
+    await syncManifest(conn, photos);
+    if (pending.length === 0) {
+      nextDelay = 4000;
       return;
     }
 

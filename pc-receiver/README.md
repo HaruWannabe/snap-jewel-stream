@@ -42,8 +42,18 @@ To stop a phone (lost phone, staff left), click **Remove** on the admin page.
 | New photo | `AWRG101.jpg` |
 | Retake on the same phone | the same file is replaced |
 | Photo renamed on the phone | new name saved, old file moved to `_replaced\` |
-| A *different* photo arrives with a name already in the inbox | saved as `AWRG101 (2).jpg` and flagged **DUPLICATE NAME** in red |
+| Photo **deleted** on the phone (wrong category, bad shot) | its file is moved to `_deleted\`, so the inbox count matches the phone |
+| Deleted and retaken under the same name | the new photo replaces the old one (no more `(2)` copies) |
+| Another phone sends a name already in the inbox | **not** put in the inbox: a copy goes to `_conflicts\`, the phone shows "already sent by Phone X", and the original stays |
+| Upload cut off part-way (Wi-Fi drop, phone timed out) | **nothing is saved**; the phone sends it again by itself. This used to make half-grey photos |
+| Damaged (half-grey) photos already in the inbox or Prime folder | listed in red at the top of the admin page; re-send them from the phone |
 | Name already exists in the Prime folder | saved, flagged **ALREADY IN PRIME FOLDER** |
+
+Nothing is ever deleted: `_deleted`, `_replaced`, `_conflicts` and `_damaged` are ordinary folders
+inside the inbox. Deletes are only mirrored for photos taken in the last 48 hours
+(`mirror_deletes_hours` in config.json, 0 = off), so clearing old photos off a phone never touches
+older files. If a phone suddenly reports most of its recent photos gone (app reinstalled), nothing
+is moved and the console says so.
 
 The admin page shows the last 60 photos. Everything is also logged to `received.csv`, which opens in Excel. It is fine to keep it open; uploads keep working and the log catches up once you close it.
 

@@ -15,6 +15,7 @@ Run:  python receiver.py          (first run creates config.json next to this fi
 from __future__ import annotations
 
 import csv
+import hashlib
 import html
 import json
 import os
@@ -52,6 +53,10 @@ DEFAULT_CONFIG = {
     "prime_photos_folder": "",
     # Leave "" to auto-detect from Tailscale (https://<pc>.<tailnet>.ts.net).
     "public_url": "",
+    # A photo deleted on the phone is moved out of the inbox into _deleted\ - but only
+    # photos taken within this many hours, so clearing old photos off a phone never
+    # touches older files. Set 0 to turn delete-mirroring off.
+    "mirror_deletes_hours": 48,
 }
 
 lock = threading.Lock()
@@ -171,6 +176,63 @@ def unique_path(folder: Path, name: str) -> Path:
         n += 1
 
 
+def jpeg_complete(data: bytes) -> bool:
+    """A whole JPEG starts with FFD8 and ends with FFD9. A cut-off upload has the
+    start but not the end - that is the 'top 20% then grey' photo."""
+    return len(data) >= 1000 and data[:2] == b"\xff\xd8" and data.rstrip(b"\x00")[-2:] == b"\xff\xd9"
+
+
+def file_complete(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            head = f.read(2)
+            f.seek(max(0, path.stat().st_size - 64))
+            tail = f.read()
+        return head == b"\xff\xd8" and tail.rstrip(b"\x00")[-2:] == b"\xff\xd9"
+    except OSError:
+        return True  # can't tell (file locked) - don't cry wolf
+
+
+_checked: dict[str, tuple[float, bool]] = {}   # path -> (modified time, complete?)
+
+
+def damaged_photos(folder: Path | None, limit: int = 50) -> list[str]:
+    """JPEGs in a folder that were cut off part-way (half grey). Read only; each
+    file is opened once and only again if it changes, so a big Prime folder is cheap."""
+    if not folder or not folder.is_dir():
+        return []
+    bad = []
+    try:
+        entries = sorted(folder.iterdir())
+    except OSError:
+        return []
+    for p in entries:
+        if p.suffix.lower() not in (".jpg", ".jpeg"):
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        seen = _checked.get(str(p))
+        if not seen or seen[0] != mtime:
+            seen = (mtime, file_complete(p))
+            _checked[str(p)] = seen
+        if not seen[1]:
+            bad.append(p.name)
+            if len(bad) >= limit:
+                break
+    return bad
+
+
+def park(path: Path, sub: str) -> Path:
+    """Move a file out of the inbox into a sub-folder. Never deletes anything."""
+    dest_dir = INBOX / sub
+    dest_dir.mkdir(exist_ok=True)
+    dest = unique_path(dest_dir, path.name)
+    shutil.move(str(path), str(dest))
+    return dest
+
+
 def same_bytes(path: Path, data: bytes) -> bool:
     try:
         return path.stat().st_size == len(data) and path.read_bytes() == data
@@ -178,33 +240,59 @@ def same_bytes(path: Path, data: bytes) -> bool:
         return False
 
 
-def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes) -> dict:
+class Conflict(Exception):
+    """Another photo already owns this name. Shown on the phone, which keeps the photo."""
+
+
+def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes, taken_at: int | None = None) -> dict:
     """Writes one photo into the inbox. Returns {savedAs, note}."""
     phone = state["phones"][phone_key]["name"]
     notes = []
     with lock:
         prev = state["photos"].get(photo_id)
         prev_path = INBOX / prev["savedAs"] if prev else None
-        target = None
 
+        # An older version arriving late (a slow retry overtaken by a retake) must
+        # never replace the newer photo.
+        if prev and taken_at is not None and prev.get("takenAt") is not None and taken_at < prev["takenAt"]:
+            say(f"[{datetime.now():%H:%M:%S}] {phone}: ignored an older copy of {filename}")
+            return {"ok": True, "savedAs": prev["savedAs"], "note": "older copy ignored"}
+
+        target = None
         if prev_path and prev_path.exists():
             if prev.get("filename", prev["savedAs"]) == filename:
                 target = prev_path  # same photo again: replace it in place
                 notes.append("sent again (same photo)" if same_bytes(prev_path, data) else "retake, replaced")
             else:
                 # Same photo renamed on the phone: park the old file instead of leaving two copies.
-                replaced = INBOX / "_replaced"
-                replaced.mkdir(exist_ok=True)
-                shutil.move(str(prev_path), str(unique_path(replaced, prev_path.name)))
+                park(prev_path, "_replaced")
                 notes.append(f"renamed on phone (was {prev_path.name})")
 
         if target is None:
             target = INBOX / filename
             if target.exists() and same_bytes(target, data):
-                notes.append("sent again (same photo)")  # identical file already there: no (2) copy
+                notes.append("sent again (same photo)")
             elif target.exists():
-                target = unique_path(INBOX, filename)  # never overwrite another photo's file
-                notes.append("DUPLICATE NAME - another photo already has this name, check tag number")
+                owner_id, owner = next(((k, v) for k, v in state["photos"].items()
+                                        if v.get("savedAs") == filename and k != photo_id), (None, None))
+                if owner and owner.get("phoneKey") == phone_key and owner_id in deleted_on_phone.get(phone_key, set()):
+                    # the phone deleted the old photo and took this one under the same name
+                    park(target, "_deleted")
+                    notes.append("replaced a photo deleted on the phone")
+                elif owner is None and not file_complete(target):
+                    park(target, "_damaged")       # a cut-off file from an older receiver
+                    notes.append("replaced a damaged (cut-off) file")
+                else:
+                    # Never a silent "name (2).jpg": keep a copy aside and tell the phone.
+                    who = owner.get("phone") if owner else "someone (file was already in the folder)"
+                    (INBOX / "_conflicts").mkdir(exist_ok=True)
+                    aside = unique_path(INBOX / "_conflicts", filename)
+                    tmp = aside.with_name(aside.name + ".part")
+                    tmp.write_bytes(data)
+                    os.replace(tmp, aside)
+                    log_row(phone, filename, f"_conflicts/{aside.name}", f"DUPLICATE NAME - {filename} was already sent by {who}")
+                    say(f"[{datetime.now():%H:%M:%S}] {phone}: DUPLICATE {filename} (already from {who}) - kept in _conflicts")
+                    raise Conflict(f"{filename} was already sent by {who}. Check the tag number, then rename or delete this photo.")
 
         if PRIME and (PRIME / filename).exists():
             notes.append("ALREADY IN PRIME FOLDER")
@@ -213,7 +301,8 @@ def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes) -> di
         tmp.write_bytes(data)
         os.replace(tmp, target)
 
-        state["photos"][photo_id] = {"savedAs": target.name, "filename": filename, "phone": phone, "at": int(time.time())}
+        state["photos"][photo_id] = {"savedAs": target.name, "filename": filename, "phone": phone,
+                                     "phoneKey": phone_key, "takenAt": taken_at, "at": int(time.time())}
         state["phones"][phone_key]["lastSeen"] = int(time.time())
         state["phones"][phone_key]["count"] = state["phones"][phone_key].get("count", 0) + 1
         save_json(STATE_PATH, state)
@@ -222,6 +311,50 @@ def store_photo(phone_key: str, photo_id: str, filename: str, data: bytes) -> di
     log_row(phone, filename, target.name, note)
     say(f"[{datetime.now():%H:%M:%S}] {phone}: {target.name} {('- ' + note) if note else ''}")
     return {"ok": True, "savedAs": target.name, "note": note}
+
+
+# photo ids each phone reported as deleted in its latest list (this run only)
+deleted_on_phone: dict[str, set[str]] = {}
+
+
+def apply_manifest(phone_key: str, since: int, ids: set[str]) -> dict:
+    """
+    The phone lists every photo it still has that was taken since `since`. Anything
+    this receiver got from that phone in that window and is not on the list was
+    deleted on the phone (a wrong category, a bad shot), so its file is moved from
+    the inbox to _deleted. Moved, never deleted. Without this a fixed mistake left
+    an extra photo behind (45 photos for 44 items).
+    """
+    hours = float(config.get("mirror_deletes_hours", 48) or 0)
+    if hours <= 0:
+        return {"ok": True, "moved": []}
+    floor = int((time.time() - hours * 3600) * 1000)
+    since = max(since, floor)
+    phone = state["phones"][phone_key]["name"]
+    with lock:
+        mine = {pid: rec for pid, rec in state["photos"].items()
+                if rec.get("phoneKey") == phone_key and isinstance(rec.get("takenAt"), int)
+                and rec["takenAt"] >= since and not rec.get("deletedOnPhone")}
+        gone = {pid: rec for pid, rec in mine.items() if pid not in ids}
+        deleted_on_phone[phone_key] = set(gone)
+        # A phone that lost its storage (app reinstalled) would list nothing: don't
+        # empty the inbox for that - a person should look.
+        if len(gone) > 10 and len(gone) > len(mine) / 2:
+            say(f"{phone}: says {len(gone)} of {len(mine)} recent photos are gone - NOT moving them (app reset?)")
+            return {"ok": True, "moved": [], "note": "too many to move automatically"}
+        moved = []
+        for pid, rec in gone.items():
+            path = INBOX / rec["savedAs"]
+            if path.exists():
+                dest = park(path, "_deleted")
+                moved.append(rec["savedAs"])
+                log_row(phone, rec.get("filename", rec["savedAs"]), f"_deleted/{dest.name}", "deleted on phone - moved out of inbox")
+                say(f"[{datetime.now():%H:%M:%S}] {phone}: {rec['savedAs']} deleted on phone -> _deleted")
+            rec["deletedOnPhone"] = int(time.time())
+            rec["savedAs"] = f"_deleted/{rec['savedAs']}"
+        if gone:
+            save_json(STATE_PATH, state)
+    return {"ok": True, "moved": moved}
 
 
 # ---------------- phone API (behind tailscale serve) ----------------
@@ -238,7 +371,7 @@ class PhoneAPI(BaseHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers",
-                         "x-api-key, content-type, x-photo-id, x-filename, x-taken-at, x-phone-name")
+                         "x-api-key, content-type, x-photo-id, x-filename, x-taken-at, x-phone-name, x-size, x-sha256")
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Max-Age", "86400")
 
@@ -278,7 +411,24 @@ class PhoneAPI(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BYTES:
             return self.reply(413, {"error": "Photo is too large."})
-        data = self.rfile.read(length) if length else b""
+        try:
+            data = self.rfile.read(length) if length else b""
+        except OSError:
+            return  # the phone gave up mid-upload; it will send again
+        if len(data) != length:
+            # Cut off part-way (phone timed out, Wi-Fi dropped). This is what used to
+            # be saved as a half-grey photo. Nothing is written; the phone retries.
+            say(f"(an upload was cut off after {len(data)} of {length} bytes - not saved, the phone will resend)")
+            return self.reply(409, {"error": "Upload was cut off - sending again."})
+
+        if path == "/api/manifest":
+            try:
+                body = json.loads(data or b"{}")
+                ids = {str(x) for x in body.get("ids", [])}
+                since = int(body.get("since", 0))
+            except Exception:
+                return self.reply(400, {"error": "Bad photo list"})
+            return self.reply(200, apply_manifest(key, since, ids))
 
         if path == "/api/pair":
             try:
@@ -304,8 +454,20 @@ class PhoneAPI(BaseHTTPRequestHandler):
             if len(data) < 1000 or data[:2] != b"\xff\xd8":
                 say(f"REFUSED {filename}: not a JPEG ({len(data)} bytes)")
                 return self.reply(400, {"error": "Saved image is not a JPEG"})
+            want_size = self.headers.get("x-size")
+            want_sha = (self.headers.get("x-sha256") or "").strip().lower()
+            if (want_size and want_size.isdigit() and int(want_size) != len(data)) or \
+                    (want_sha and hashlib.sha256(data).hexdigest() != want_sha) or not jpeg_complete(data):
+                say(f"(incomplete copy of {filename} arrived - not saved, the phone will resend)")
+                return self.reply(409, {"error": f"{filename} arrived incomplete - sending again."})
             try:
-                return self.reply(200, store_photo(key, photo_id, filename, data))
+                taken_at = int(self.headers.get("x-taken-at") or "")
+            except ValueError:
+                taken_at = None
+            try:
+                return self.reply(200, store_photo(key, photo_id, filename, data, taken_at))
+            except Conflict as c:
+                return self.reply(422, {"error": str(c)})
             except Exception as e:  # never drop the connection: tell the phone what went wrong
                 say(f"ERROR saving {filename}: {e}")
                 return self.reply(500, {"error": f"PC could not save {filename}: {e}"})
@@ -335,6 +497,7 @@ button{{font-size:15px;padding:8px 14px;border-radius:8px;border:1px solid #888;
 <h1>{pc_name} - photo receiver</h1>
 <p>Inbox folder: <code>{inbox}</code> &nbsp; <a href="/open-inbox">Open folder</a></p>
 {url_warning}
+{damaged}
 {qr_block}
 <div class="box"><h3>Phones</h3>
 <form method="post" action="/add" style="margin-bottom:12px"><input name="name" placeholder="Phone name (optional)">
@@ -373,7 +536,14 @@ def render_admin(new_key: str | None = None) -> str:
                     f"<p>In the app: Settings &rarr; Send to shop PC &rarr; Scan QR code.</p>"
                     f"<div class='qr'>{qr_svg(code)}</div><p>Or paste this code:<br><code>{html.escape(code)}</code></p>"
                     f"<p><a href='/'>Done</a></p></div>")
-    return PAGE.format(pc_name=html.escape(config["pc_name"]), inbox=html.escape(str(INBOX)), url_warning=url_warning,
+    damaged = ""
+    for label, folder in (("inbox", INBOX), ("Prime photos folder", PRIME)):
+        bad = damaged_photos(folder)
+        if bad:
+            damaged += (f"<div class='box warn'>{len(bad)} damaged (cut-off, half grey) photo(s) in the {label}: "
+                        f"{html.escape(', '.join(bad))}<br><small>Re-send them from the phone (All Photos &rarr; select "
+                        f"&rarr; Send to PC) or retake. In the inbox, a re-sent copy replaces a damaged file by itself.</small></div>")
+    return PAGE.format(pc_name=html.escape(config["pc_name"]), inbox=html.escape(str(INBOX)), url_warning=url_warning, damaged=damaged,
                        qr_block=qr_block, phones=phones, log=log, logpath=html.escape(str(LOG_PATH)))
 
 

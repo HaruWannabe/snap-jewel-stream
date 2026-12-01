@@ -47,3 +47,17 @@ describe('Tagging Line client', () => {
     expect(new Headers(options?.headers).get('x-api-key')).toBe('key');
   });
 });
+describe('photography before tagging', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it('gives untagged items a provisional lot-tray-compartment filename so Capture is enabled', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      sublot_id: 's1', lot_no: 'L12', sublot_no: 1, items: [
+        { sequence: 1, tray_code: 'A', compartment_no: 7, ser_no: null, filename: null, pcs: 1, status: 'pending' },
+        { sequence: 2, tray_code: 'A', compartment_no: 8, ser_no: 66, filename: 'awgr66.jpg', pcs: 1, status: 'pending' },
+      ],
+    }), { status: 200 })));
+    const s = await getTaggingLineSublot({ baseUrl: 'https://line.example', deviceKey: 'k' } as never, 's1');
+    expect(s.items.map((i) => i.filename)).toEqual(['L12-A-07.jpg', 'awgr66.jpg']);
+  });
+});
