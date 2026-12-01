@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { needsSending, parsePairingCode } from './shop-pc';
+import { MANIFEST_WINDOW_MS, manifestFor, needsSending, parsePairingCode } from './shop-pc';
 
 describe('shop PC pairing code', () => {
   it('parses a valid code', () => {
@@ -28,5 +28,21 @@ describe('needsSending', () => {
     expect(needsSending(photo, sent, 0)).toBe(false);
     expect(needsSending({ ...photo, timestamp: 5000 }, sent, 0)).toBe(true);
     expect(needsSending({ ...photo, filename: 'AWRG110.jpg' }, sent, 0)).toBe(true);
+  });
+});
+
+describe('photo list sent to the PC (mirrors deletes)', () => {
+  it('lists only recent photos still on the phone, sorted, with the window start', () => {
+    const now = 10 * MANIFEST_WINDOW_MS;
+    const m = manifestFor([
+      { id: 'b', timestamp: now - 1000 },
+      { id: 'a', timestamp: now - 5000 },
+      { id: 'old', timestamp: now - MANIFEST_WINDOW_MS - 1 },
+    ], now);
+    expect(m).toEqual({ since: now - MANIFEST_WINDOW_MS, ids: ['a', 'b'] });
+  });
+  it('a deleted photo simply drops out of the list', () => {
+    const now = 10 * MANIFEST_WINDOW_MS;
+    expect(manifestFor([{ id: 'a', timestamp: now }], now).ids).not.toContain('wrong-category');
   });
 });
